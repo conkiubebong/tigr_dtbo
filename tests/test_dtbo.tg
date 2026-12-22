@@ -1,0 +1,235 @@
+from dtbo import DtboImage, DtboEntry, dtbo_unpack, dtbo_pack, dtbo_add, dtbo_remove, dtbo_flags
+from dtbo.fdt import FdtTree, FdtNode, fdt_new, fdt_parse, fdt_pack, fdt_find, fdt_has, fdt_walk, fdt_get, fdt_set, fdt_del
+from dtbo.fdt import fdt_add_child, fdt_del_child, fdt_u32, fdt_str, fdt_strs, fdt_cells, fdt_set_u32, fdt_set_str, fdt_set_strs, fdt_set_cells
+from dtbo.fdt import dtb_split, dtb_split_tail, dtb_scan
+from dtbo.dts import dts_dump, dts_parse, dts_value
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def raises_fdt(data: list[int]) -> bool:
+    try:
+        fdt_parse(data)
+    except ValueError:
+        return True
+    return False
+
+
+def raises_dtbo(data: list[int]) -> bool:
+    try:
+        dtbo_unpack(data)
+    except ValueError:
+        return True
+    return False
+
+
+def raises_dts(text: str) -> bool:
+    try:
+        dts_parse(text)
+    except ValueError:
+        return True
+    return False
+
+
+def sample_tree() -> FdtTree:
+    tr: FdtTree = fdt_new()
+    fdt_set_u32(tr.root, "#address-cells", 2)
+    fdt_set_u32(tr.root, "#size-cells", 1)
+    fdt_set_str(tr.root, "model", "Test Board")
+    fdt_set_strs(tr.root, "compatible", ["acme,board", "acme,soc"])
+    soc: FdtNode = fdt_add_child(tr.root, "soc")
+    fdt_set(soc, "ranges", [])
+    uart: FdtNode = fdt_add_child(soc, "uart@1000")
+    fdt_set_cells(uart, "reg", [0, 4096, 256])
+    fdt_set(uart, "mac", [0, 17, 34, 51, 68])
+    fdt_set_str(uart, "status", "okay")
+    chosen: FdtNode = fdt_add_child(tr.root, "chosen")
+    fdt_set_str(chosen, "bootargs", "console=ttyS0 root=/dev/ram")
+    tr.rsv_addr.append(0x80000000)
+    tr.rsv_size.append(0x1000)
+    return tr
+
+
+# --- fdt ---
+tr: FdtTree = sample_tree()
+blob: list[int] = fdt_pack(tr)
+t.ok(blob[0] == 0xD0 and blob[3] == 0xED, "magic")
+t.ok(len(blob) == (blob[4] << 24) + (blob[5] << 16) + (blob[6] << 8) + blob[7], "totalsize matches")
+back: FdtTree = fdt_parse(blob)
+t.ok(fdt_pack(back) == blob, "fdt round trip bytes")
+t.ok(fdt_str(fdt_find(back, "/"), "model") == "Test Board", "model")
+t.ok(fdt_strs(back.root, "compatible") == ["acme,board", "acme,soc"], "compatible")
+t.ok(fdt_u32(back.root, "#address-cells") == 2, "u32")
+t.ok(fdt_cells(fdt_find(back, "/soc/uart@1000"), "reg") == [0, 4096, 256], "cells")
+t.ok(fdt_has(back, "/soc/uart"), "base name match")
+t.ok(not fdt_has(back, "/soc/nothing"), "missing node")
+t.ok(len(back.rsv_addr) == 1 and back.rsv_addr[0] == 0x80000000 and back.rsv_size[0] == 4096, "memreserve")
+t.ok(fdt_walk(back) == ["/", "/soc", "/soc/uart@1000", "/chosen"], "walk")
+
+# patch: same-length edit, longer edit, new property, delete
+u: FdtNode = fdt_find(back, "/soc/uart@1000")
+fdt_set_str(u, "status", "disabled")
+fdt_set_u32(u, "clock-frequency", 24000000)
+fdt_del(u, "mac")
+fdt_set_str(fdt_find(back, "/chosen"), "bootargs", "quiet")
+blob2: list[int] = fdt_pack(back)
+chk: FdtTree = fdt_parse(blob2)
+t.ok(fdt_str(fdt_find(chk, "/soc/uart@1000"), "status") == "disabled", "patched string")
+t.ok(fdt_u32(fdt_find(chk, "/soc/uart@1000"), "clock-frequency") == 24000000, "new prop")
+t.ok(fdt_str(fdt_find(chk, "/chosen"), "bootargs") == "quiet", "shorter")
+t.ok(len(fdt_find(chk, "/soc/uart@1000").props) == 3, "deleted prop gone")
+t.ok(fdt_pack(chk) == blob2, "patched round trip")
+t.ok(fdt_del_child(chk.root, "chosen") and not fdt_has(chk, "/chosen"), "delete node")
+t.ok(raises_fdt([]), "empty")
+t.ok(raises_fdt([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]), "bad magic")
+t.ok(raises_fdt(blob[0:len(blob) - 5]), "truncated")
+bad: list[int] = blob[0:len(blob)]
+bad[23] = 3
+t.ok(raises_fdt(bad), "old version")
+bad2: list[int] = blob[0:len(blob)]
+bad2[blob[8 + 3] + 3] = 7
+t.ok(raises_fdt(bad2), "unknown token")
+
+# layout kept: gaps and slack
+padded: list[int] = blob[0:len(blob)]
+padded.extend([0, 0, 0, 0, 0, 0, 0, 0])
+padded[4] = 0
+padded[5] = 0
+padded[6] = (len(padded) >> 8) & 255
+padded[7] = len(padded) & 255
+pt: FdtTree = fdt_parse(padded)
+t.ok(len(pt.slack) == 8, "slack kept")
+t.ok(fdt_pack(pt) == padded, "slack round trip")
+
+# split and scan
+both: list[int] = blob + blob2 + [0, 0, 0, 0]
+parts: list[list[int]] = dtb_split(both)
+t.ok(len(parts) == 2 and parts[0] == blob and parts[1] == blob2, "split")
+t.ok(dtb_split_tail(both) == len(blob) + len(blob2), "split tail")
+t.ok(dtb_scan([9, 9] + both) == [2, 2 + len(blob)], "scan odd offsets")
+
+# --- dts ---
+text: str = dts_dump(back)
+hd: str = "/dts-v1/;\n\n/memreserve/ 0x0000000080000000 0x0000000000001000;\n\n/ {\n"
+t.ok(text[0:len(hd)] == hd, "dts header")
+t.ok(text.find("\t#address-cells = <0x02>;\n") >= 0, "dts cells")
+t.ok(text.find("\tcompatible = \"acme,board\", \"acme,soc\";\n") >= 0, "dts strings")
+t.ok(text.find("\t\tranges;\n") >= 0, "dts empty prop")
+t.ok(text.find("\t\t\treg = <0x00 0x1000 0x100>;\n") >= 0, "dts nested cells")
+t.ok(dts_value([0, 17, 34, 51, 68]) == "[00 11 22 33 44]", "dts bytes")
+t.ok(dts_value([97, 10, 34, 0]) == "\"a\\n\\\"\"", "dts escapes")
+t.ok(dts_value([0, 0, 0, 0]) == "<0x00>", "zero cell not a string")
+t.ok(dts_value([65, 66, 67, 0]) == "\"ABC\"", "4 byte string")
+tr2: FdtTree = dts_parse(text)
+t.ok(dts_dump(tr2) == text, "dts dump/parse/dump")
+t.ok(fdt_pack(tr2) != [], "dts to blob")
+tr3: FdtTree = fdt_parse(fdt_pack(tr2))
+t.ok(dts_dump(tr3) == text, "dts via blob")
+
+src: str = "/dts-v1/;\n// comment\n/* block */\n/ {\n\tmodel = \"x\\ty\";\n\tl: node@1 {\n\t\tp = <1 0x10 'a' 010>, <0xffffffff>;\n\t\tb = [00 aabb], [cc];\n\t\tq = /bits/ 8 <1 2>, /bits/ 16 <0x1234>;\n\t\tflag;\n\t\tdel = \"a\";\n\t\t/delete-property/ del;\n\t};\n\tdead {\n\t};\n\t/delete-node/ dead;\n};\n/ {\n\tnode@1 {\n\t\tmore = <5>;\n\t};\n};\n"
+tr4: FdtTree = dts_parse(src)
+n1: FdtNode = fdt_find(tr4, "/node@1")
+t.ok(fdt_get(n1, "p") == [0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 97, 0, 0, 0, 8, 255, 255, 255, 255], "dts cells parse")
+t.ok(fdt_get(n1, "b") == [0, 170, 187, 204], "dts bytes parse")
+t.ok(fdt_get(n1, "q") == [1, 2, 18, 52], "dts bits parse")
+t.ok(fdt_get(n1, "flag") == [], "dts empty parse")
+t.ok(fdt_get(n1, "more") == [0, 0, 0, 5], "dts merge")
+t.ok(not fdt_has(tr4, "/dead") and len(n1.props) == 5, "dts deletes")
+t.ok(fdt_get(tr4.root, "model") == [120, 9, 121, 0], "dts string escape")
+t.ok(raises_dts("/ { p = &foo; };"), "dts reference refused")
+t.ok(raises_dts("/ { p = <1 2; };"), "dts unterminated")
+t.ok(raises_dts("/ { p = \"abc; };"), "dts unterminated string")
+t.ok(raises_dts("/ { n { }; "), "dts missing close")
+t.ok(raises_dts("/ { p = <zz>; };"), "dts bad number")
+t.ok(raises_dts("/ { p = [0]; };"), "dts odd hex")
+
+# --- dtbo ---
+img: DtboImage = DtboImage()
+img.version = 1
+e1: DtboEntry = dtbo_add(img, blob, 7, 1, 5)
+e2: DtboEntry = dtbo_add(img, blob2, 8, 2, 0)
+raw: list[int] = dtbo_pack(img)
+t.ok(raw[0] == 0xD7 and raw[3] == 0x1E, "dtbo magic")
+t.ok(len(raw) == 32 + 64 + len(blob) + len(blob2), "dtbo size")
+u1: DtboImage = dtbo_unpack(raw)
+t.ok(len(u1.entries) == 2 and u1.entries[0].data == blob and u1.entries[1].data == blob2, "dtbo unpack data")
+t.ok(u1.entries[0].id == 7 and u1.entries[1].rev == 2 and dtbo_flags(u1.entries[0]) == 5, "dtbo fields")
+t.ok(dtbo_pack(u1) == raw, "dtbo round trip")
+# gaps, pre bytes, tail, odd entry size are kept
+fancy: list[int] = []
+for b in raw[0:32]:
+    fancy.append(b)
+fancy[11] = 36
+fancy[15] = 36
+fancy[23] = 36
+fancy.extend([9, 9, 9, 9])
+i0: int = 0
+while i0 < 2:
+    fancy.extend(raw[32 + i0 * 32:64 + i0 * 32])
+    fancy.extend([1, 2, 3, 4])
+    i0 += 1
+off0: int = len(fancy)
+fancy.extend([0xEE, 0xEE])
+fancy.extend(blob)
+fancy.extend([0xDD])
+fancy.extend(blob2)
+fancy.extend([0xAA, 0xBB, 0xCC])
+# patch sizes/offsets of the entries
+def put32at(d: list[int], o: int, v: int) -> None:
+    d[o] = (v >> 24) & 255
+    d[o + 1] = (v >> 16) & 255
+    d[o + 2] = (v >> 8) & 255
+    d[o + 3] = v & 255
+
+
+# header: entries_offset points to 36 now
+put32at(fancy, 20, 36)
+put32at(fancy, 4, len(fancy) - 3)
+put32at(fancy, 36, len(blob))
+put32at(fancy, 40, off0 + 2)
+put32at(fancy, 36 + 36, len(blob2))
+put32at(fancy, 40 + 36, off0 + 2 + len(blob) + 1)
+f1: DtboImage = dtbo_unpack(fancy)
+t.ok(len(f1.pre) == 4 and len(f1.tail) == 3 and f1.total_pad == 0, "dtbo pre/tail")
+t.ok(len(f1.entries[0].gap) == 2 and len(f1.entries[1].gap) == 1 and f1.entries[0].extra == [1, 2, 3, 4], "dtbo gap/extra")
+t.ok(dtbo_pack(f1) == fancy, "dtbo fancy round trip")
+# edit a blob: sizes and offsets are recomputed
+f1.entries[0].data = blob2
+nb: list[int] = dtbo_pack(f1)
+f2: DtboImage = dtbo_unpack(nb)
+t.ok(f2.entries[0].data == blob2 and f2.entries[1].data == blob2, "dtbo edit")
+dtbo_remove(f2, 0)
+f3: DtboImage = dtbo_unpack(dtbo_pack(f2))
+t.ok(len(f3.entries) == 1 and f3.entries[0].data == blob2, "dtbo remove")
+t.ok(raises_dtbo([]), "dtbo empty")
+t.ok(raises_dtbo(raw[0:100]), "dtbo truncated blob")
+bd: list[int] = raw[0:len(raw)]
+bd[0] = 0
+t.ok(raises_dtbo(bd), "dtbo bad magic")
+bv: list[int] = raw[0:len(raw)]
+bv[31] = 9
+t.ok(raises_dtbo(bv), "dtbo bad version")
+bo: list[int] = raw[0:len(raw)]
+bo[16 + 3] = 200
+t.ok(raises_dtbo(bo), "dtbo huge count")
+
+print("passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")

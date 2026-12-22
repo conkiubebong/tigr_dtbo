@@ -1,1 +1,244 @@
-# dtbo: public re-exports for tigr_dtbo
+"""Android DT table image (dtbo.img, magic 0xd7b7ab1e), header versions 0 and 1.
+
+All fields are big endian. The 32 byte header holds magic, total_size,
+header_size, dt_entry_size, dt_entry_count, dt_entries_offset, page_size and
+version. Each entry (32 bytes) is dt_size, dt_offset, id, rev and four custom
+words; in version 1 the first custom word is `flags`. The DTB blobs follow the
+entry table. Everything that is not a field (bytes between header and table,
+gaps between blobs, trailing bytes, unknown entry bytes) is kept, so an
+unmodified image is rebuilt byte for byte.
+
+Submodules: `dtbo.fdt` (device tree blobs), `dtbo.dts` (text form),
+`dtbo.files` (folders and files on disk).
+"""
+
+DTBO_MAGIC: int = 0xD7B7AB1E
+DTBO_HEADER_SIZE: int = 32
+DTBO_ENTRY_SIZE: int = 32
+
+
+class DtboEntry:
+    """One device tree: `data` (the DTB bytes), id, rev and `custom` (4 words;
+    `custom[0]` is the flags word of version 1). `offset` is the position in
+    the source image (-1 for a new entry), `gap` the bytes in front of the blob
+    that the image holds beyond the previous blob, `extra` entry bytes past 32."""
+    data: list[int]
+    id: int
+    rev: int
+    custom: list[int]
+    offset: int
+    gap: list[int]
+    extra: list[int]
+
+    def __init__(self) -> None:
+        self.data = []
+        self.id = 0
+        self.rev = 0
+        self.custom = [0, 0, 0, 0]
+        self.offset = -1
+        self.gap = []
+        self.extra = []
+
+
+class DtboImage:
+    """The image: header fields as read, `pre` (bytes between the 32 byte
+    header and the entry table), `total_pad` (total_size minus the end of the
+    last blob), `tail` (bytes after the last blob) and the entries in table order."""
+    version: int
+    header_size: int
+    entry_size: int
+    entries_offset: int
+    page_size: int
+    total_pad: int
+    pre: list[int]
+    tail: list[int]
+    entries: list[DtboEntry]
+
+    def __init__(self) -> None:
+        self.version = 0
+        self.header_size = DTBO_HEADER_SIZE
+        self.entry_size = DTBO_ENTRY_SIZE
+        self.entries_offset = DTBO_HEADER_SIZE
+        self.page_size = 2048
+        self.total_pad = 0
+        self.pre = []
+        self.tail = []
+        self.entries = []
+
+
+def _be32(d: list[int], o: int) -> int:
+    return (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]
+
+
+def _put32(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+
+def dtbo_flags(e: DtboEntry) -> int:
+    """The flags word of a version 1 entry."""
+    return e.custom[0]
+
+
+def dtbo_unpack(data: list[int]) -> DtboImage:
+    """Parse a dtbo.img. Raises ValueError for a bad magic or version, a
+    truncated table or blobs that overlap or lie outside the image."""
+    n: int = len(data)
+    if n < DTBO_HEADER_SIZE:
+        raise ValueError("dtbo: image is shorter than the header")
+    if _be32(data, 0) != DTBO_MAGIC:
+        raise ValueError("dtbo: bad magic")
+    img: DtboImage = DtboImage()
+    total: int = _be32(data, 4)
+    img.header_size = _be32(data, 8)
+    img.entry_size = _be32(data, 12)
+    count: int = _be32(data, 16)
+    img.entries_offset = _be32(data, 20)
+    img.page_size = _be32(data, 24)
+    img.version = _be32(data, 28)
+    if img.version != 0 and img.version != 1:
+        raise ValueError("dtbo: unsupported version " + str(img.version))
+    if img.entry_size < DTBO_ENTRY_SIZE or img.entry_size > 4096:
+        raise ValueError("dtbo: bad dt_entry_size " + str(img.entry_size))
+    if img.entries_offset < DTBO_HEADER_SIZE or img.entries_offset + count * img.entry_size > n:
+        raise ValueError("dtbo: entry table is outside the image")
+    if count > 65536:
+        raise ValueError("dtbo: implausible entry count")
+    img.pre = data[DTBO_HEADER_SIZE:img.entries_offset]
+    table_end: int = img.entries_offset + count * img.entry_size
+    offs: list[int] = []
+    i: int = 0
+    while i < count:
+        p: int = img.entries_offset + i * img.entry_size
+        e: DtboEntry = DtboEntry()
+        size: int = _be32(data, p)
+        e.offset = _be32(data, p + 4)
+        e.id = _be32(data, p + 8)
+        e.rev = _be32(data, p + 12)
+        e.custom = [_be32(data, p + 16), _be32(data, p + 20), _be32(data, p + 24), _be32(data, p + 28)]
+        e.extra = data[p + 32:p + img.entry_size]
+        if e.offset < table_end or e.offset + size > n:
+            raise ValueError("dtbo: blob " + str(i) + " is outside the image")
+        e.data = data[e.offset:e.offset + size]
+        img.entries.append(e)
+        offs.append(e.offset)
+        i += 1
+    # gaps are measured in offset order
+    order: list[int] = _order(img)
+    cur: int = table_end
+    k: int = 0
+    while k < len(order):
+        e2: DtboEntry = img.entries[order[k]]
+        if e2.offset < cur:
+            raise ValueError("dtbo: blobs overlap")
+        e2.gap = data[cur:e2.offset]
+        cur = e2.offset + len(e2.data)
+        k += 1
+    img.tail = data[cur:n]
+    img.total_pad = total - cur
+    return img
+
+
+def _order(img: DtboImage) -> list[int]:
+    """Entry indices sorted by source offset (new entries last, table order kept for ties)."""
+    order: list[int] = []
+    i: int = 0
+    while i < len(img.entries):
+        key: int = img.entries[i].offset
+        if key < 0:
+            key = 0x7FFFFFFFFFFF
+        pos: int = len(order)
+        while pos > 0:
+            prev: int = img.entries[order[pos - 1]].offset
+            if prev < 0:
+                prev = 0x7FFFFFFFFFFF
+            if prev > key:
+                pos -= 1
+            else:
+                break
+        order = order[0:pos] + [i] + order[pos:len(order)]
+        i += 1
+    return order
+
+
+def dtbo_pack(img: DtboImage) -> list[int]:
+    """Build the image. Blobs are laid out in source order right after the
+    entry table, keeping each entry's gap; offsets, sizes and total_size are
+    recomputed, so editing or adding blobs just works."""
+    count: int = len(img.entries)
+    order: list[int] = _order(img)
+    table_end: int = img.entries_offset + count * img.entry_size
+    offsets: list[int] = []
+    i: int = 0
+    while i < count:
+        offsets.append(0)
+        i += 1
+    cur: int = table_end
+    k: int = 0
+    while k < count:
+        e: DtboEntry = img.entries[order[k]]
+        cur += len(e.gap)
+        offsets[order[k]] = cur
+        cur += len(e.data)
+        k += 1
+    out: list[int] = []
+    _put32(out, DTBO_MAGIC)
+    _put32(out, cur + img.total_pad)
+    _put32(out, img.header_size)
+    _put32(out, img.entry_size)
+    _put32(out, count)
+    _put32(out, img.entries_offset)
+    _put32(out, img.page_size)
+    _put32(out, img.version)
+    out.extend(img.pre)
+    i = 0
+    while i < count:
+        e3: DtboEntry = img.entries[i]
+        _put32(out, len(e3.data))
+        _put32(out, offsets[i])
+        _put32(out, e3.id)
+        _put32(out, e3.rev)
+        _put32(out, e3.custom[0])
+        _put32(out, e3.custom[1])
+        _put32(out, e3.custom[2])
+        _put32(out, e3.custom[3])
+        out.extend(e3.extra)
+        j: int = len(e3.extra)
+        while j < img.entry_size - DTBO_ENTRY_SIZE:
+            out.append(0)
+            j += 1
+        i += 1
+    k = 0
+    while k < count:
+        e4: DtboEntry = img.entries[order[k]]
+        out.extend(e4.gap)
+        out.extend(e4.data)
+        k += 1
+    out.extend(img.tail)
+    return out
+
+
+def dtbo_add(img: DtboImage, data: list[int], dt_id: int = 0, rev: int = 0, flags: int = 0) -> DtboEntry:
+    """Append a blob (placed last in the image; `flags` goes to custom[0])."""
+    e: DtboEntry = DtboEntry()
+    e.data = data
+    e.id = dt_id
+    e.rev = rev
+    e.custom[0] = flags
+    img.entries.append(e)
+    return e
+
+
+def dtbo_remove(img: DtboImage, index: int) -> None:
+    """Drop entry `index`; the gap in front of it is dropped with it."""
+    if index < 0 or index >= len(img.entries):
+        raise ValueError("dtbo: no entry " + str(index))
+    keep: list[DtboEntry] = []
+    i: int = 0
+    while i < len(img.entries):
+        if i != index:
+            keep.append(img.entries[i])
+        i += 1
+    img.entries = keep

@@ -1,0 +1,638 @@
+"""Flattened device tree (FDT / DTB, magic 0xd00dfeed): parse, edit, write.
+
+A blob is a 28 to 40 byte header, the memory reserve map, the structure block
+(BEGIN_NODE / PROP / END_NODE tokens) and the strings block. Only versions 16
+and 17 are supported (everything since 2008). The parser keeps the strings
+block, each property's name offset and the gaps between the blocks, so an
+unmodified tree is written back byte for byte. Values are `list[int]` bytes.
+"""
+
+FDT_MAGIC: int = 0xD00DFEED
+FDT_BEGIN_NODE: int = 1
+FDT_END_NODE: int = 2
+FDT_PROP: int = 3
+FDT_NOP: int = 4
+FDT_END: int = 9
+
+
+class FdtProp:
+    """A property: name, raw value bytes and the offset of its name in the
+    strings block it was read from (-1 for a new property)."""
+    name: str
+    value: list[int]
+    nameoff: int
+    pad: list[int]
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.value = []
+        self.nameoff = -1
+        self.pad = []
+
+
+class FdtNode:
+    """A node: name (empty for the root, `name@unit` otherwise), properties and children, in file order."""
+    name: str
+    npad: list[int]
+    props: list[FdtProp]
+    children: list[FdtNode]
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.npad = []
+        self.props = []
+        self.children = []
+
+
+class FdtTree:
+    """A parsed blob. `rsv_addr` / `rsv_size` is the memory reserve map.
+    `strings`, `g0`..`g2`, `slack` and `canonical` keep the layout of the
+    source blob so it can be reproduced. `nops` counts FDT_NOP tokens dropped
+    while reading (the output then differs from the source)."""
+    root: FdtNode
+    rsv_addr: list[int]
+    rsv_size: list[int]
+    version: int
+    last_comp: int
+    boot_cpuid: int
+    strings: list[int]
+    g0: list[int]
+    g1: list[int]
+    g2: list[int]
+    slack: list[int]
+    canonical: bool
+    nops: int
+
+    def __init__(self) -> None:
+        self.root = FdtNode()
+        self.rsv_addr = []
+        self.rsv_size = []
+        self.version = 17
+        self.last_comp = 16
+        self.boot_cpuid = 0
+        self.strings = []
+        self.g0 = []
+        self.g1 = []
+        self.g2 = []
+        self.slack = []
+        self.canonical = False
+        self.nops = 0
+
+
+def _be32(d: list[int], o: int) -> int:
+    return (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]
+
+
+def _be64(d: list[int], o: int) -> int:
+    return (_be32(d, o) << 32) | _be32(d, o + 4)
+
+
+def _put32(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+
+def _put64(out: list[int], v: int) -> None:
+    _put32(out, (v >> 32) & 0xFFFFFFFF)
+    _put32(out, v & 0xFFFFFFFF)
+
+
+def _pad4(out: list[int]) -> None:
+    while len(out) % 4 != 0:
+        out.append(0)
+
+
+def _pad_with(out: list[int], pad: list[int]) -> None:
+    """Pad to 4 bytes with the bytes kept from the source blob when they fit, else zeros."""
+    need: int = (4 - len(out) % 4) % 4
+    if len(pad) == need:
+        out.extend(pad)
+    else:
+        _pad4(out)
+
+
+def _cstr(d: list[int], o: int, limit: int) -> str:
+    s: str = ""
+    i: int = o
+    while True:
+        if i >= limit:
+            raise ValueError("fdt: string is not terminated")
+        if d[i] == 0:
+            break
+        s += chr(d[i])
+        i += 1
+    return s
+
+
+def fdt_bytes_of(s: str) -> list[int]:
+    """Text to bytes, without a terminator."""
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch) & 255)
+    return out
+
+
+def fdt_new() -> FdtTree:
+    """An empty version 17 tree with an unnamed root node."""
+    return FdtTree()
+
+
+def fdt_parse(data: list[int], offset: int = 0) -> FdtTree:
+    """Parse the blob that starts at `offset` of `data`. Raises ValueError for
+    a bad magic, truncated blob, unsupported version or malformed structure."""
+    n: int = len(data)
+    if offset < 0 or offset + 28 > n:
+        raise ValueError("fdt: data too short for a header")
+    if _be32(data, offset) != FDT_MAGIC:
+        raise ValueError("fdt: bad magic")
+    total: int = _be32(data, offset + 4)
+    if total < 28 or offset + total > n:
+        raise ValueError("fdt: totalsize exceeds the data")
+    d: list[int] = data[offset:offset + total]
+    off_struct: int = _be32(d, 8)
+    off_str: int = _be32(d, 12)
+    off_rsv: int = _be32(d, 16)
+    t: FdtTree = FdtTree()
+    t.version = _be32(d, 20)
+    t.last_comp = _be32(d, 24)
+    if t.version < 16 or t.last_comp > 17:
+        raise ValueError("fdt: unsupported version " + str(t.version))
+    hdr: int = 36
+    if t.version >= 17:
+        hdr = 40
+    if total < hdr:
+        raise ValueError("fdt: header is truncated")
+    t.boot_cpuid = _be32(d, 28)
+    size_str: int = _be32(d, 32)
+    end: int = total
+    if t.version >= 17:
+        end = off_struct + _be32(d, 36)
+        if end > total:
+            raise ValueError("fdt: structure block exceeds the blob")
+    if off_str > total or off_str + size_str > total:
+        raise ValueError("fdt: strings block exceeds the blob")
+    if off_struct < hdr or off_struct + 4 > total or off_rsv < hdr:
+        raise ValueError("fdt: bad block offsets")
+    t.strings = d[off_str:off_str + size_str]
+    # memory reserve map
+    p: int = off_rsv
+    while True:
+        if p + 16 > total:
+            raise ValueError("fdt: memory reserve map is not terminated")
+        a: int = _be64(d, p)
+        s: int = _be64(d, p + 8)
+        p += 16
+        if a == 0 and s == 0:
+            break
+        t.rsv_addr.append(a)
+        t.rsv_size.append(s)
+    rsv_end: int = p
+    # structure block
+    p = off_struct
+    stack: list[FdtNode] = []
+    have_root: bool = False
+    while True:
+        if p + 4 > end:
+            raise ValueError("fdt: structure block ends without FDT_END")
+        tok: int = _be32(d, p)
+        p += 4
+        if tok == FDT_BEGIN_NODE:
+            nm: str = _cstr(d, p, end)
+            node: FdtNode = FdtNode()
+            node.name = nm
+            node.npad = d[p + len(nm) + 1:(p + len(nm) + 1 + 3) // 4 * 4]
+            p = (p + len(nm) + 1 + 3) // 4 * 4
+            if len(stack) == 0:
+                if have_root:
+                    raise ValueError("fdt: more than one root node")
+                t.root = node
+                have_root = True
+            else:
+                stack[len(stack) - 1].children.append(node)
+            stack.append(node)
+        elif tok == FDT_END_NODE:
+            if len(stack) == 0:
+                raise ValueError("fdt: unbalanced FDT_END_NODE")
+            stack = stack[0:len(stack) - 1]
+        elif tok == FDT_PROP:
+            if len(stack) == 0 or p + 8 > end:
+                raise ValueError("fdt: property outside a node")
+            plen: int = _be32(d, p)
+            noff: int = _be32(d, p + 4)
+            p += 8
+            if p + plen > end:
+                raise ValueError("fdt: property value is truncated")
+            if noff >= size_str:
+                raise ValueError("fdt: property name offset is outside the strings block")
+            pr: FdtProp = FdtProp()
+            pr.name = _cstr(t.strings, noff, size_str)
+            pr.nameoff = noff
+            pr.value = d[p:p + plen]
+            pr.pad = d[p + plen:(p + plen + 3) // 4 * 4]
+            p =(p + plen + 3) // 4 * 4
+            stack[len(stack) - 1].props.append(pr)
+        elif tok == FDT_NOP:
+            t.nops += 1
+        elif tok == FDT_END:
+            break
+        else:
+            raise ValueError("fdt: unknown token " + str(tok))
+    if len(stack) != 0 or not have_root:
+        raise ValueError("fdt: unbalanced nodes")
+    consumed: int = p - off_struct
+    if off_rsv >= hdr and off_struct >= rsv_end and off_str >= off_struct + consumed and total >= off_str + size_str:
+        t.canonical = True
+        t.g0 = d[hdr:off_rsv]
+        t.g1 = d[rsv_end:off_struct]
+        t.g2 = d[off_struct + consumed:off_str]
+        t.slack = d[off_str + size_str:total]
+    return t
+
+
+class _Writer:
+    strs: list[int]
+    index: dict[str, int]
+    built: bool
+    out: list[int]
+
+    def __init__(self) -> None:
+        self.strs = []
+        self.index = {}
+        self.built = False
+        self.out = []
+
+
+def _name_at(strs: list[int], o: int) -> str:
+    s: str = ""
+    i: int = o
+    while i < len(strs) and strs[i] != 0:
+        s += chr(strs[i])
+        i += 1
+    return s
+
+
+def _matches(strs: list[int], o: int, name: str) -> bool:
+    if o < 0 or o + len(name) >= len(strs):
+        return False
+    i: int = 0
+    while i < len(name):
+        if strs[o + i] != (ord(name[i]) & 255):
+            return False
+        i += 1
+    return strs[o + len(name)] == 0
+
+
+def _intern(w: _Writer, name: str) -> int:
+    if not w.built:
+        w.built = True
+        i: int = 0
+        n: int = len(w.strs)
+        while i < n:
+            s: str = ""
+            j: int = i
+            while j < n and w.strs[j] != 0:
+                s += chr(w.strs[j])
+                j += 1
+            if j < n and s not in w.index:
+                w.index[s] = i
+            i += 1
+    if name in w.index:
+        return w.index[name]
+    off: int = len(w.strs)
+    for ch in name:
+        w.strs.append(ord(ch) & 255)
+    w.strs.append(0)
+    w.index[name] = off
+    return off
+
+
+def _emit(w: _Writer, node: FdtNode) -> None:
+    out: list[int] = w.out
+    _put32(out, FDT_BEGIN_NODE)
+    for ch in node.name:
+        out.append(ord(ch) & 255)
+    out.append(0)
+    _pad_with(out, node.npad)
+    for p in node.props:
+        _put32(out, FDT_PROP)
+        _put32(out, len(p.value))
+        if p.nameoff >= 0 and _matches(w.strs, p.nameoff, p.name):
+            _put32(out, p.nameoff)
+        else:
+            _put32(out, _intern(w, p.name))
+        out.extend(p.value)
+        _pad_with(out, p.pad)
+    for c in node.children:
+        _emit(w, c)
+    _put32(out, FDT_END_NODE)
+
+
+def fdt_pack(tree: FdtTree) -> list[int]:
+    """Serialize the tree to a blob (header, reserve map, structure, strings).
+    Strings of the source blob and its block gaps are kept; names of new
+    properties are appended to the strings block."""
+    w: _Writer = _Writer()
+    w.strs = tree.strings[0:len(tree.strings)]
+    _emit(w, tree.root)
+    _put32(w.out, FDT_END)
+    hdr: int = 36
+    if tree.version >= 17:
+        hdr = 40
+    g0: list[int] = tree.g0
+    g1: list[int] = tree.g1
+    g2: list[int] = tree.g2
+    slack: list[int] = tree.slack
+    if not tree.canonical:
+        g0 = []
+        while hdr + len(g0) < (hdr + 7) // 8 * 8:
+            g0.append(0)
+        g1 = []
+        g2 = []
+        slack = []
+    rsv_off: int = hdr + len(g0)
+    rsv_len: int = (len(tree.rsv_addr) + 1) * 16
+    struct_off: int = rsv_off + rsv_len + len(g1)
+    str_off: int = struct_off + len(w.out) + len(g2)
+    total: int = str_off + len(w.strs) + len(slack)
+    out: list[int] = []
+    _put32(out, FDT_MAGIC)
+    _put32(out, total)
+    _put32(out, struct_off)
+    _put32(out, str_off)
+    _put32(out, rsv_off)
+    _put32(out, tree.version)
+    _put32(out, tree.last_comp)
+    _put32(out, tree.boot_cpuid)
+    _put32(out, len(w.strs))
+    if tree.version >= 17:
+        _put32(out, len(w.out))
+    out.extend(g0)
+    i: int = 0
+    while i < len(tree.rsv_addr):
+        _put64(out, tree.rsv_addr[i])
+        _put64(out, tree.rsv_size[i])
+        i += 1
+    _put64(out, 0)
+    _put64(out, 0)
+    out.extend(g1)
+    out.extend(w.out)
+    out.extend(g2)
+    out.extend(w.strs)
+    out.extend(slack)
+    return out
+
+
+def dtb_scan(data: list[int]) -> list[int]:
+    """Offsets (any alignment) where a plausible FDT header starts: magic,
+    version 16 or 17, block offsets inside totalsize and totalsize inside the data."""
+    found: list[int] = []
+    n: int = len(data)
+    i: int = 0
+    while i + 40 <= n:
+        if data[i] == 0xD0 and data[i + 1] == 0x0D and data[i + 2] == 0xFE and data[i + 3] == 0xED:
+            total: int = _be32(data, i + 4)
+            ver: int = _be32(data, i + 20)
+            if total >= 40 and i + total <= n and ver >= 16 and ver <= 17 and _be32(data, i + 8) < total and _be32(data, i + 12) <= total and _be32(data, i + 16) < total:
+                found.append(i)
+        i += 1
+    return found
+
+
+def dtb_split(data: list[int]) -> list[list[int]]:
+    """Cut `data` into back to back blobs by their totalsize fields, from
+    offset 0. Stops at the first position that is not an FDT header; those
+    bytes are available through `dtb_split_tail`. Raises ValueError when a blob is truncated."""
+    out: list[list[int]] = []
+    n: int = len(data)
+    pos: int = 0
+    while pos + 8 <= n and _be32(data, pos) == FDT_MAGIC:
+        size: int = _be32(data, pos + 4)
+        if size < 28 or pos + size > n:
+            raise ValueError("fdt: blob at offset " + str(pos) + " is truncated")
+        out.append(data[pos:pos + size])
+        pos += size
+    return out
+
+
+def dtb_split_tail(data: list[int]) -> int:
+    """Offset where `dtb_split` stopped (len(data) when everything was consumed)."""
+    n: int = len(data)
+    pos: int = 0
+    while pos + 8 <= n and _be32(data, pos) == FDT_MAGIC:
+        size: int = _be32(data, pos + 4)
+        if size < 28 or pos + size > n:
+            raise ValueError("fdt: blob at offset " + str(pos) + " is truncated")
+        pos += size
+    return pos
+
+
+# ---- tree access ---------------------------------------------------------
+
+def _base_name(name: str) -> str:
+    at: int = name.find("@")
+    if at < 0:
+        return name
+    return name[0:at]
+
+
+def _child_index(node: FdtNode, name: str) -> int:
+    i: int = 0
+    while i < len(node.children):
+        if node.children[i].name == name:
+            return i
+        i += 1
+    if name.find("@") < 0:
+        i = 0
+        while i < len(node.children):
+            if _base_name(node.children[i].name) == name:
+                return i
+            i += 1
+    return -1
+
+
+def fdt_has(tree: FdtTree, path: str) -> bool:
+    """True when the node path exists ("/", "/soc/uart@1000"). A component
+    without `@` also matches the first child with that base name."""
+    cur: FdtNode = tree.root
+    for part in path.split("/"):
+        if part == "":
+            continue
+        k: int = _child_index(cur, part)
+        if k < 0:
+            return False
+        cur = cur.children[k]
+    return True
+
+
+def fdt_find(tree: FdtTree, path: str) -> FdtNode:
+    """The node at `path`; raises ValueError when it does not exist."""
+    cur: FdtNode = tree.root
+    for part in path.split("/"):
+        if part == "":
+            continue
+        k: int = _child_index(cur, part)
+        if k < 0:
+            raise ValueError("fdt: no node '" + path + "'")
+        cur = cur.children[k]
+    return cur
+
+
+def fdt_walk(tree: FdtTree) -> list[str]:
+    """Paths of all nodes, parents before children."""
+    out: list[str] = []
+    _walk(tree.root, "", out)
+    return out
+
+
+def _walk(node: FdtNode, path: str, out: list[str]) -> None:
+    here: str = path + "/" + node.name
+    if path == "" and node.name == "":
+        here = "/"
+    out.append(here)
+    base: str = here
+    if here == "/":
+        base = ""
+    for c in node.children:
+        _walk(c, base, out)
+
+
+def fdt_prop_index(node: FdtNode, name: str) -> int:
+    i: int = 0
+    while i < len(node.props):
+        if node.props[i].name == name:
+            return i
+        i += 1
+    return -1
+
+
+def fdt_get(node: FdtNode, name: str) -> list[int]:
+    """Raw value of a property; raises ValueError when missing."""
+    i: int = fdt_prop_index(node, name)
+    if i < 0:
+        raise ValueError("fdt: no property '" + name + "'")
+    return node.props[i].value
+
+
+def fdt_set(node: FdtNode, name: str, value: list[int]) -> None:
+    """Set a property's raw value, creating the property when needed."""
+    i: int = fdt_prop_index(node, name)
+    if i >= 0:
+        node.props[i].value = value
+        node.props[i].pad = []
+        return
+    p: FdtProp = FdtProp()
+    p.name = name
+    p.value = value
+    node.props.append(p)
+
+
+def fdt_del(node: FdtNode, name: str) -> bool:
+    """Remove a property; False when it was not there."""
+    i: int = fdt_prop_index(node, name)
+    if i < 0:
+        return False
+    keep: list[FdtProp] = []
+    j: int = 0
+    while j < len(node.props):
+        if j != i:
+            keep.append(node.props[j])
+        j += 1
+    node.props = keep
+    return True
+
+
+def fdt_add_child(parent: FdtNode, name: str) -> FdtNode:
+    """Append a new empty child; raises ValueError when the name exists."""
+    i: int = 0
+    while i < len(parent.children):
+        if parent.children[i].name == name:
+            raise ValueError("fdt: node '" + name + "' already exists")
+        i += 1
+    c: FdtNode = FdtNode()
+    c.name = name
+    parent.children.append(c)
+    return c
+
+
+def fdt_del_child(parent: FdtNode, name: str) -> bool:
+    keep: list[FdtNode] = []
+    found: bool = False
+    for c in parent.children:
+        if c.name == name and not found:
+            found = True
+        else:
+            keep.append(c)
+    parent.children = keep
+    return found
+
+
+def fdt_cells(node: FdtNode, name: str) -> list[int]:
+    """Value as big endian 32-bit cells; raises ValueError when the length is not a multiple of 4."""
+    v: list[int] = fdt_get(node, name)
+    if len(v) % 4 != 0:
+        raise ValueError("fdt: property '" + name + "' is not made of cells")
+    out: list[int] = []
+    i: int = 0
+    while i < len(v):
+        out.append(_be32(v, i))
+        i += 4
+    return out
+
+
+def fdt_u32(node: FdtNode, name: str) -> int:
+    """First cell of a property."""
+    c: list[int] = fdt_cells(node, name)
+    if len(c) == 0:
+        raise ValueError("fdt: property '" + name + "' is empty")
+    return c[0]
+
+
+def fdt_strs(node: FdtNode, name: str) -> list[str]:
+    """Value as a list of NUL separated strings."""
+    v: list[int] = fdt_get(node, name)
+    out: list[str] = []
+    s: str = ""
+    i: int = 0
+    while i < len(v):
+        if v[i] == 0:
+            out.append(s)
+            s = ""
+        else:
+            s += chr(v[i])
+        i += 1
+    if s != "":
+        out.append(s)
+    return out
+
+
+def fdt_str(node: FdtNode, name: str) -> str:
+    """First string of a property ("" when empty)."""
+    l: list[str] = fdt_strs(node, name)
+    if len(l) == 0:
+        return ""
+    return l[0]
+
+
+def fdt_set_cells(node: FdtNode, name: str, cells: list[int]) -> None:
+    v: list[int] = []
+    for c in cells:
+        _put32(v, c & 0xFFFFFFFF)
+    fdt_set(node, name, v)
+
+
+def fdt_set_u32(node: FdtNode, name: str, value: int) -> None:
+    fdt_set_cells(node, name, [value])
+
+
+def fdt_set_strs(node: FdtNode, name: str, values: list[str]) -> None:
+    v: list[int] = []
+    for s in values:
+        v.extend(fdt_bytes_of(s))
+        v.append(0)
+    fdt_set(node, name, v)
+
+
+def fdt_set_str(node: FdtNode, name: str, value: str) -> None:
+    fdt_set_strs(node, name, [value])

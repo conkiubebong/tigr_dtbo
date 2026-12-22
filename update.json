@@ -1,14 +1,30 @@
 {
-  "name": "tigr_dtbo",
-  "description": "Android dtbo.img (DT table) and FDT/DTB reader, editor and writer in pure Tigr.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
-  "latest": "",
-  "versions": {},
-  "imports": [
-    "dtbo"
-  ],
-  "verified_targets": []
+    "domain":  "android-device",
+    "summary":  "Unpack and rebuild Android dtbo.img (DT table v0/v1) and kernel DTB bundles byte for byte, parse, patch and write flattened device trees, dump them as .dts text and compile a simple .dts, in memory or as a folder with a manifest.",
+    "description":  "Android dtbo.img (DT table) and FDT/DTB reader, editor and writer in pure Tigr.",
+    "imports":  [
+                    "dtbo"
+                ],
+    "use_when":  "Unpack, edit and repack dtbo.img or dtb.img (change a device tree property, add or remove an overlay) without dtc, mkdtboimg or WSL; works with tigr_bootimg for the boot partitions around it.",
+    "verified_targets":  [
+
+                         ],
+    "name":  "tigr_dtbo",
+    "keywords":  [
+                     "dtbo",
+                     "dtb",
+                     "dts",
+                     "fdt",
+                     "devicetree",
+                     "device-tree",
+                     "overlay",
+                     "mkdtboimg",
+                     "dtc",
+                     "android",
+                     "rom"
+                 ],
+    "latest":  "",
+    "versions":  {
+
+                 }
 }

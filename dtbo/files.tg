@@ -1,0 +1,198 @@
+"""dtbo.img and DTB files on disk: unpack to a folder and pack back, split kernel DTB bundles, convert to and from .dts.
+
+Folder made by `dtbo_file_extract`: `dtb_00.dtb`, `dtb_01.dtb`, ... (one per
+entry, in table order) and `dtbo.txt`, the manifest. The manifest has the header
+fields as `name=value` lines and one `entry` line per blob (tab separated: file
+name, id, rev, custom0..custom3, source offset, gap, extra). Byte strings
+(`pre`, `tail`, `gap`, `extra`) are written as `-` (empty), `zN` (N zero
+bytes) or `x` plus hex. Edit a .dtb (or the id/rev/flags columns) and pack again.
+Windows build: uses `tigrfs_windows`.
+"""
+
+import tigrfs_windows as fs
+from dtbo import DtboImage, DtboEntry, dtbo_unpack, dtbo_pack
+from dtbo.fdt import dtb_split, dtb_split_tail, fdt_parse, fdt_pack
+from dtbo.dts import dts_dump, dts_parse
+
+
+def _hex2(b: int) -> str:
+    digits: str = "0123456789abcdef"
+    return digits[(b >> 4) & 15] + digits[b & 15]
+
+
+def _enc(b: list[int]) -> str:
+    if len(b) == 0:
+        return "-"
+    allzero: bool = True
+    for v in b:
+        if v != 0:
+            allzero = False
+    if allzero:
+        return "z" + str(len(b))
+    parts: list[str] = []
+    for v2 in b:
+        parts.append(_hex2(v2))
+    return "x" + "".join(parts)
+
+
+def _hexval(c: str) -> int:
+    if c >= "0" and c <= "9":
+        return ord(c) - 48
+    if c >= "a" and c <= "f":
+        return ord(c) - 87
+    if c >= "A" and c <= "F":
+        return ord(c) - 55
+    raise ValueError("dtbo: bad hex digit in manifest")
+
+
+def _dec(s: str) -> list[int]:
+    out: list[int] = []
+    if s == "-" or s == "":
+        return out
+    if s[0] == "z":
+        n: int = int(s[1:len(s)])
+        i: int = 0
+        while i < n:
+            out.append(0)
+            i += 1
+        return out
+    if s[0] == "x" and (len(s) - 1) % 2 == 0:
+        j: int = 1
+        while j + 1 < len(s):
+            out.append(_hexval(s[j]) * 16 + _hexval(s[j + 1]))
+            j += 2
+        return out
+    raise ValueError("dtbo: bad byte string '" + s + "' in manifest")
+
+
+def _name(prefix: str, i: int, ext: str) -> str:
+    s: str = str(i)
+    if len(s) < 2:
+        s = "0" + s
+    return prefix + s + ext
+
+
+def dtbo_file_extract(src: str, outdir: str) -> int:
+    """Unpack dtbo image file `src` into `outdir`; returns the number of blobs."""
+    img: DtboImage = dtbo_unpack(fs.read_file(src))
+    fs.create_dir_all(outdir)
+    m: str = "version=" + str(img.version) + "\n"
+    m += "header_size=" + str(img.header_size) + "\n"
+    m += "entry_size=" + str(img.entry_size) + "\n"
+    m += "entries_offset=" + str(img.entries_offset) + "\n"
+    m += "page_size=" + str(img.page_size) + "\n"
+    m += "total_pad=" + str(img.total_pad) + "\n"
+    m += "pre=" + _enc(img.pre) + "\n"
+    m += "tail=" + _enc(img.tail) + "\n"
+    i: int = 0
+    while i < len(img.entries):
+        e: DtboEntry = img.entries[i]
+        fname: str = _name("dtb_", i, ".dtb")
+        fs.write_file(fs.path_join(outdir, fname), e.data)
+        m += "entry\t" + fname + "\t" + str(e.id) + "\t" + str(e.rev) + "\t" + str(e.custom[0]) + "\t" + str(e.custom[1]) + "\t" + str(e.custom[2]) + "\t" + str(e.custom[3])
+        m += "\t" + str(e.offset) + "\t" + _enc(e.gap) + "\t" + _enc(e.extra) + "\n"
+        i += 1
+    fs.write_text(fs.path_join(outdir, "dtbo.txt"), m)
+    return len(img.entries)
+
+
+def dtbo_file_pack(srcdir: str, dst: str) -> int:
+    """Pack a folder made by `dtbo_file_extract` into image file `dst`; returns
+    the number of blobs. Raises ValueError when the manifest or a blob is missing or malformed."""
+    mp: str = fs.path_join(srcdir, "dtbo.txt")
+    if not fs.is_file(mp):
+        raise ValueError("dtbo: dtbo.txt not found in " + srcdir)
+    img: DtboImage = DtboImage()
+    for line in fs.read_text(mp).split("\n"):
+        ln: str = line
+        if len(ln) > 0 and ln[len(ln) - 1] == "\r":
+            ln = ln[0:len(ln) - 1]
+        if len(ln) == 0:
+            continue
+        if ln[0:6] == "entry\t":
+            f: list[str] = ln.split("\t")
+            if len(f) < 11:
+                raise ValueError("dtbo: bad entry line")
+            e: DtboEntry = DtboEntry()
+            path: str = fs.path_join(srcdir, f[1])
+            if f[1].find("/") >= 0 or f[1].find("\\") >= 0 or f[1].find("..") >= 0:
+                raise ValueError("dtbo: unsafe file name '" + f[1] + "'")
+            if not fs.is_file(path):
+                raise ValueError("dtbo: blob listed in dtbo.txt is missing: " + f[1])
+            e.data = fs.read_file(path)
+            e.id = int(f[2])
+            e.rev = int(f[3])
+            e.custom = [int(f[4]), int(f[5]), int(f[6]), int(f[7])]
+            e.offset = int(f[8])
+            e.gap = _dec(f[9])
+            e.extra = _dec(f[10])
+            img.entries.append(e)
+            continue
+        at: int = ln.find("=")
+        if at < 0:
+            raise ValueError("dtbo: bad manifest line")
+        key: str = ln[0:at]
+        val: str = ln[at + 1:len(ln)]
+        if key == "version":
+            img.version = int(val)
+        elif key == "header_size":
+            img.header_size = int(val)
+        elif key == "entry_size":
+            img.entry_size = int(val)
+        elif key == "entries_offset":
+            img.entries_offset = int(val)
+        elif key == "page_size":
+            img.page_size = int(val)
+        elif key == "total_pad":
+            img.total_pad = int(val)
+        elif key == "pre":
+            img.pre = _dec(val)
+        elif key == "tail":
+            img.tail = _dec(val)
+        else:
+            raise ValueError("dtbo: unknown manifest key '" + key + "'")
+    fs.write_file(dst, dtbo_pack(img))
+    return len(img.entries)
+
+
+def dtb_file_split(src: str, outdir: str) -> int:
+    """Split a file of back to back DTBs (kernel dtb bundle) into `dtb_00.dtb`,
+    ...; bytes after the last blob go to `tail.bin`. Returns the number of blobs."""
+    data: list[int] = fs.read_file(src)
+    parts: list[list[int]] = dtb_split(data)
+    fs.create_dir_all(outdir)
+    i: int = 0
+    while i < len(parts):
+        fs.write_file(fs.path_join(outdir, _name("dtb_", i, ".dtb")), parts[i])
+        i += 1
+    cut: int = dtb_split_tail(data)
+    if cut < len(data):
+        fs.write_file(fs.path_join(outdir, "tail.bin"), data[cut:len(data)])
+    return len(parts)
+
+
+def dtb_file_join(srcdir: str, dst: str) -> int:
+    """Concatenate `dtb_00.dtb`, `dtb_01.dtb`, ... of `srcdir` (and `tail.bin`) into `dst`; returns the blob count."""
+    out: list[int] = []
+    i: int = 0
+    while True:
+        p: str = fs.path_join(srcdir, _name("dtb_", i, ".dtb"))
+        if not fs.is_file(p):
+            break
+        out.extend(fs.read_file(p))
+        i += 1
+    tp: str = fs.path_join(srcdir, "tail.bin")
+    if fs.is_file(tp):
+        out.extend(fs.read_file(tp))
+    fs.write_file(dst, out)
+    return i
+
+
+def dtb_file_to_dts(src: str, dst: str) -> None:
+    """Write the .dts text of DTB file `src` to `dst`."""
+    fs.write_text(dst, dts_dump(fdt_parse(fs.read_file(src))))
+
+
+def dts_file_to_dtb(src: str, dst: str) -> None:
+    """Compile .dts file `src` (subset, see dtbo.dts) to DTB file `dst`."""
+    fs.write_file(dst, fdt_pack(dts_parse(fs.read_text(src))))

@@ -1,0 +1,9 @@
+Format definitions:
+- Android DT table image ("dtbo.img", magic 0xd7b7ab1e, header versions 0 and 1): the AOSP document
+  "Device Tree Overlays / DTB/DTBO Partitions" and the layout of `struct dt_table_header` / `dt_table_entry`
+  (AOSP system/libufdt/utils, Apache-2.0).
+- Flattened device tree (magic 0xd00dfeed): the Devicetree Specification (Apache-2.0) and
+  the dtc/libfdt format description. The .dts text layout follows the output style of dtc (GPL-2.0+ / BSD-2-Clause libfdt).
+
+This module contains no code from AOSP, libfdt or dtc. It is written from the format descriptions and
+checked against real dtbo.img and dtb.img files. Repository license: MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).

@@ -1,0 +1,121 @@
+import tigrfs_windows as fs
+from dtbo import DtboImage, dtbo_unpack, dtbo_pack
+from dtbo.fdt import FdtTree, FdtNode, fdt_parse, fdt_pack, fdt_find, fdt_set_u32, fdt_u32, fdt_set_str, fdt_str, fdt_walk, dtb_split, dtb_scan
+from dtbo.dts import dts_dump, dts_parse
+from dtbo.files import dtbo_file_extract, dtbo_file_pack, dtb_file_split, dtb_file_join, dtb_file_to_dts, dts_file_to_dtb
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+base: str = fs.path_join(fs.temp_dir(), "tigr_dtbo_test_run")
+if fs.exists(base):
+    fs.remove_all(base)
+fs.create_dir_all(base)
+
+root: str = "E:\\github\\AOSP_16_R2\\AOSP_16_R2\\release_model\\"
+dtbos: list[str] = [
+    "exynos2100\\device_tree\\r9s\\prebuilt\\dtbo.img",
+    "exynos2100\\device_tree\\o1s\\prebuilt\\dtbo.img",
+    "F711_RECOVERY\\device_tree\\prebuilt\\dtbo.img",
+    "F721_RECOVERY\\device_tree\\prebuilt\\dtbo.img",
+    "exynos2100\\device_tree\\r9s\\prebuilt\\dtb",
+]
+bundles: list[str] = [
+    "F711_RECOVERY\\device_tree\\prebuilt\\dtb.img",
+    "F721_RECOVERY\\device_tree\\prebuilt\\dtb.img",
+]
+
+
+def check_blob(blob: list[int], label: str, deep: bool) -> None:
+    tr: FdtTree = fdt_parse(blob)
+    t.ok(fdt_pack(tr) == blob, label + " fdt byte-exact")
+    if deep:
+        text: str = dts_dump(tr)
+        tr2: FdtTree = dts_parse(text)
+        t.ok(dts_dump(tr2) == text, label + " dts round trip")
+        tr3: FdtTree = fdt_parse(fdt_pack(tr2))
+        t.ok(dts_dump(tr3) == text, label + " dts->dtb->dts")
+        # patch one property and parse again
+        fdt_set_str(tr.root, "tigr-test", "patched")
+        fdt_set_u32(tr.root, "tigr-test-cell", 1234567)
+        tr4: FdtTree = fdt_parse(fdt_pack(tr))
+        t.ok(fdt_str(tr4.root, "tigr-test") == "patched" and fdt_u32(tr4.root, "tigr-test-cell") == 1234567, label + " patch")
+        t.ok(len(fdt_walk(tr4)) == len(fdt_walk(tr)), label + " same node count")
+
+
+n_real: int = 0
+for rel in dtbos:
+    path: str = root + rel
+    if not fs.is_file(path):
+        print("skip " + rel)
+        continue
+    n_real += 1
+    data: list[int] = fs.read_file(path)
+    img: DtboImage = dtbo_unpack(data)
+    t.ok(len(img.entries) > 0, rel + " has entries")
+    t.ok(dtbo_pack(img) == data, rel + " dtbo byte-exact")
+    i: int = 0
+    while i < len(img.entries):
+        check_blob(img.entries[i].data, rel + "#" + str(i), i < 2)
+        i += 1
+    out: str = fs.path_join(base, "x" + str(n_real))
+    cnt: int = dtbo_file_extract(path, out)
+    t.ok(cnt == len(img.entries), rel + " extract count")
+    back: str = fs.path_join(base, "back" + str(n_real) + ".img")
+    dtbo_file_pack(out, back)
+    t.ok(fs.read_file(back) == data, rel + " folder round trip")
+    print("ok " + rel + " entries=" + str(len(img.entries)))
+
+for rel2 in bundles:
+    path2: str = root + rel2
+    if not fs.is_file(path2):
+        print("skip " + rel2)
+        continue
+    n_real += 1
+    data2: list[int] = fs.read_file(path2)
+    parts: list[list[int]] = dtb_split(data2)
+    t.ok(len(parts) > 0, rel2 + " has blobs")
+    total: int = 0
+    j: int = 0
+    while j < len(parts):
+        check_blob(parts[j], rel2 + "#" + str(j), j == 0)
+        total += len(parts[j])
+        j += 1
+    t.ok(len(dtb_scan(data2)) >= len(parts), rel2 + " scan finds the blobs")
+    d2: str = fs.path_join(base, "b" + str(n_real))
+    dtb_file_split(path2, d2)
+    joined: str = fs.path_join(base, "b" + str(n_real) + ".bin")
+    dtb_file_join(d2, joined)
+    t.ok(fs.read_file(joined) == data2, rel2 + " split/join")
+    print("ok " + rel2 + " blobs=" + str(len(parts)) + " bytes=" + str(total) + "/" + str(len(data2)))
+
+# synthetic folder round trip needs no real data
+tr5: FdtTree = dts_parse("/dts-v1/;\n/ {\n\tmodel = \"m\";\n\tn {\n\t\tp = <1 2>;\n\t};\n};\n")
+f5: str = fs.path_join(base, "s.dts")
+fs.write_text(f5, dts_dump(tr5))
+b5: str = fs.path_join(base, "s.dtb")
+dts_file_to_dtb(f5, b5)
+t.ok(fs.read_file(b5) == fdt_pack(tr5), "dts file to dtb")
+g5: str = fs.path_join(base, "s2.dts")
+dtb_file_to_dts(b5, g5)
+t.ok(fs.read_text(g5) == dts_dump(tr5), "dtb file to dts")
+
+fs.remove_all(base)
+print("real inputs " + str(n_real) + ", passed " + str(t.passed) + " failed " + str(t.failed))
+if t.failed > 0:
+    raise ValueError("tests failed")
