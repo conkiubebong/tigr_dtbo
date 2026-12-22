@@ -1,0 +1,14 @@
+{
+  "name": "tigr_dtbo",
+  "description": "Android dtbo.img (DT table) and FDT/DTB reader, editor and writer in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "dtbo"
+  ],
+  "verified_targets": []
+}
